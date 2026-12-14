@@ -1,31 +1,51 @@
-import sys, os, json
+# Малює PNG-прев'ю екранів на компʼютері (потрібен Pillow): python3 tools/preview.py preview
+import os
+import random
+import sys
+
 here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here); sys.path.insert(1, os.path.join(here, '..', 'pico'))
-sys.path.insert(2, os.path.join(here, '..', 'host'))
-import framebuf, ui
-from PIL import Image
-import claude_board
-out = sys.argv[1]
+sys.path.insert(0, here)
+sys.path.insert(1, os.path.join(here, '..', 'pico'))
+import framebuf  # noqa: E402  (імітація з tools/framebuf.py)
+import ui  # noqa: E402
+from PIL import Image  # noqa: E402
+
+out = sys.argv[1] if len(sys.argv) > 1 else 'preview'
 os.makedirs(out, exist_ok=True)
-data = claude_board.demo_payload()
-data['time'] = '14:05'
+random.seed(3)
+u24, v = [], 0
+for i in range(48):
+    v = 0 if i % 10 == 0 else min(100, v + random.randint(0, 12))
+    u24.append(v if i % 17 else -1)
+data = {
+    'time': '14:05',
+    'lim': {'5h': {'p': 39.0, 'r': 2 * 3600 + 13 * 60},
+            '7d': {'p': 41.2, 'r': 3 * 86400 + 5 * 3600},
+            '7d_sonnet': {'p': 12.0, 'r': 3 * 86400}},
+    'src': 'headers', 'age': 180, 'err': '', 'u24': u24,
+}
+
+
 def dec(c):
     c = ((c & 0xFF) << 8) | (c >> 8)
     return ((c >> 11) << 3, ((c >> 5) & 0x3F) << 2, (c & 0x1F) << 3)
-def save(fb, name, scale=2):
+
+
+def save(fb, name):
     im = Image.new('RGB', (240, 240))
     im.putdata([dec(c) for r in fb.px for c in r])
     im.resize((480, 480), Image.NEAREST).save(os.path.join(out, name))
+    return name
+
+
 fb = framebuf.FrameBuffer(None, 240, 240, framebuf.RGB565)
-imgs = []
+names = []
 for i, n in enumerate(ui.SCREENS):
-    st = {'screen': i, 'scroll': 0, 'data': data, 'link': True, 'elapsed': 0, 'server': '192.168.1.50:8765'}
-    ui.draw(fb, st); name = '%d_%s.png' % (i+1, n.lower().replace(' ', '_')); save(fb, name); imgs.append(name)
-st = {'screen': 0, 'data': None, 'link': False, 'status': ['IP 192.168.1.77', 'looking for server']}
-ui.draw(fb, st); save(fb, '0_waiting.png'); imgs.insert(0, '0_waiting.png')
-# contact sheet
-sheet = Image.new('RGB', (4*500, 2*500), (255,255,255))
-for k, n in enumerate(imgs):
-    sheet.paste(Image.open(os.path.join(out, n)), ((k%4)*500+10, (k//4)*500+10))
+    st = {'screen': i, 'data': data, 'link': True, 'elapsed': 0, 'next_in': 420, 'ip': '192.168.1.77'}
+    ui.draw(fb, st)
+    names.append(save(fb, '%d_%s.png' % (i + 1, n.lower().replace(' ', '_'))))
+sheet = Image.new('RGB', (len(names) * 500, 500), (255, 255, 255))
+for k, n in enumerate(names):
+    sheet.paste(Image.open(os.path.join(out, n)), (k * 500 + 10, 10))
 sheet.save(os.path.join(out, 'all_screens.png'))
-print(imgs)
+print(names)

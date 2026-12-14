@@ -1,4 +1,4 @@
-# Малювання екранів Claude Board. Лише framebuf, без заліза — тому ці ж функції
+# Малювання екранів Claude Board. Лише framebuf, без заліза, тому ці ж функції
 # можна запускати на компʼютері для прев'ю (tools/preview.py).
 import framebuf
 
@@ -23,7 +23,7 @@ YELLOW = rgb(240, 190, 60)
 RED = rgb(235, 80, 70)
 BLUE = rgb(90, 150, 240)
 
-SCREENS = ("LIMITS", "USAGE 24H", "TOKENS 24H", "TOKENS 7D", "SESSIONS", "CLOCK")
+SCREENS = ("LIMITS", "USAGE 24H", "CLOCK")
 
 _mono = {}
 
@@ -75,19 +75,6 @@ def level_color(p):
     if p >= 50:
         return YELLOW
     return GREEN
-
-
-def fmt_tok(n):
-    n = n or 0
-    if n >= 10000000:
-        return "%dM" % (n // 1000000)
-    if n >= 1000000:
-        return "%.1fM" % (n / 1000000)
-    if n >= 10000:
-        return "%dk" % (n // 1000)
-    if n >= 1000:
-        return "%.1fk" % (n / 1000)
-    return str(n)
 
 
 def fmt_dur(s):
@@ -169,10 +156,8 @@ def scr_limits(fb, p, el):
     err = p.get("err")
     if err:
         footer(fb, err, RED)
-    elif p.get("src") == "none":
-        footer(fb, "no limits yet: run claude", YELLOW)
-    else:
-        footer(fb, "%s, %s ago" % (p.get("src", "?"), fmt_dur(p.get("age", 0) + el)))
+    elif p.get("age") is not None:
+        footer(fb, "checked %s ago" % fmt_dur(p["age"] + el))
 
 
 def scr_usage24(fb, p, el):
@@ -202,81 +187,6 @@ def scr_usage24(fb, p, el):
         footer(fb, "history builds over time", DIM)
 
 
-def _bars(fb, vals, x0, y0, cw, ch, gap, col):
-    n = len(vals)
-    if not n:
-        return 0
-    mx = max(max(vals), 1)
-    bw = (cw - gap * (n - 1)) // n
-    for i, v in enumerate(vals):
-        h = ch * v // mx
-        x = x0 + i * (bw + gap)
-        fb.fill_rect(x, y0 + ch - 1, bw, 1, FAINT)
-        if h:
-            fb.fill_rect(x, y0 + ch - h, bw, h, col)
-    return bw
-
-
-def scr_tok24(fb, p, el):
-    vals = p.get("h") or []
-    x0, y0, cw, ch = 8, 44, 224, 140
-    mx = max(vals) if vals else 0
-    text(fb, "max/h " + fmt_tok(mx), 8, 30, DIM)
-    bw = _bars(fb, vals, x0, y0, cw, ch, 2, ACCENT)
-    h0 = p.get("h0", 0)
-    for i in range(0, len(vals), 6):
-        text(fb, "%02d" % ((h0 + i) % 24), x0 + i * (bw + 2), y0 + ch + 4, DIM)
-    t = p.get("today") or {}
-    footer(fb, "today %s tok %d msg" % (fmt_tok(t.get("tok")), t.get("msgs", 0)))
-
-
-def scr_tok7(fb, p, el):
-    vals = p.get("d") or []
-    labels = p.get("dl") or []
-    x0, y0, cw, ch = 8, 44, 224, 136
-    bw = _bars(fb, vals, x0, y0, cw, ch, 8, BLUE)
-    mx = max(vals) if vals else 0
-    for i, v in enumerate(vals):
-        x = x0 + i * (bw + 8)
-        s = fmt_tok(v)
-        h = ch * v // max(mx, 1)
-        text(fb, s, x + (bw - text_w(s)) // 2, y0 + ch - h - 10, FG)
-        if i < len(labels):
-            lb = labels[i]
-            text(fb, lb, x + (bw - text_w(lb)) // 2, y0 + ch + 4,
-                 ACCENT if i == len(vals) - 1 else DIM)
-    footer(fb, "7 days total %s tok" % fmt_tok(sum(vals)))
-
-
-def scr_sessions(fb, p, el, scroll):
-    ss = p.get("s") or []
-    if not ss:
-        ctext(fb, "No active", 90, DIM, 2)
-        ctext(fb, "sessions", 110, DIM, 2)
-        ctext(fb, "(last 30 min)", 134, FAINT)
-        return 0
-    rows = 6
-    scroll = max(0, min(scroll, len(ss) - rows)) if len(ss) > rows else 0
-    y = 30
-    for s in ss[scroll:scroll + rows]:
-        st = s.get("st")
-        col = {"work": GREEN, "wait": YELLOW}.get(st, FAINT)
-        if st == "work" and (el // 1) % 2:  # мигає, коли працює
-            col = rgb(40, 110, 60)
-        fb.fill_rect(8, y + 4, 8, 8, col)
-        text(fb, (s.get("n") or "?")[:13], 22, y, FG, 2)
-        info = s.get("m") or ""
-        if s.get("c") is not None:
-            info += " ctx%d%%" % int(s["c"])
-        info += " " + {"work": "work", "wait": "wait"}.get(st, "idle")
-        text(fb, info[:20], 22, y + 18, DIM)
-        rtext(fb, fmt_dur(s.get("a", 0) + el), 232, y + 18, DIM)
-        y += 32
-    if len(ss) > rows:
-        footer(fb, "%d-%d of %d  (up/down)" % (scroll + 1, scroll + rows, len(ss)))
-    return scroll
-
-
 def scr_clock(fb, p, el, st):
     t = p.get("time", "--:--")
     ctext(fb, t, 40, FG, 6)
@@ -289,10 +199,12 @@ def scr_clock(fb, p, el, st):
             bar(fb, 32, y, 150, 12, w["p"], level_color(w["p"]))
             rtext(fb, "%d%%" % int(w["p"] + 0.5), 232, y + 2, FG)
         y += 22
-    t = p.get("today") or {}
-    text(fb, "today  %s tok" % fmt_tok(t.get("tok")), 8, y + 8, DIM)
-    text(fb, "output %s tok" % fmt_tok(t.get("out")), 8, y + 20, DIM)
-    footer(fb, ("server " + st.get("server", "?"))[:29], FAINT)
+    nxt = st.get("next_in")
+    if nxt is not None:
+        text(fb, "next check in " + fmt_dur(nxt), 8, y + 8, DIM)
+    if p.get("src"):
+        text(fb, "source: " + p["src"], 8, y + 20, DIM)
+    footer(fb, ("IP " + st.get("ip", "?"))[:29], FAINT)
 
 
 def draw(fb, st):
@@ -301,8 +213,8 @@ def draw(fb, st):
     el = st.get("elapsed", 0)
     header(fb, st)
     if not p:
-        ctext(fb, "Waiting for", 90, DIM, 2)
-        ctext(fb, "server...", 112, DIM, 2)
+        ctext(fb, "Claude Board", 90, ACCENT, 2)
+        ctext(fb, "starting...", 112, DIM, 2)
         for i, line in enumerate(st.get("status", [])[:4]):
             ctext(fb, line[:29], 150 + i * 12, FAINT)
         return
@@ -311,14 +223,8 @@ def draw(fb, st):
         scr_limits(fb, p, el)
     elif s == 1:
         scr_usage24(fb, p, el)
-    elif s == 2:
-        scr_tok24(fb, p, el)
-    elif s == 3:
-        scr_tok7(fb, p, el)
-    elif s == 4:
-        st["scroll"] = scr_sessions(fb, p, el, st.get("scroll", 0))
     else:
         scr_clock(fb, p, el, st)
     if not st.get("link"):
         fb.fill_rect(0, H - 34, W, 12, RED)
-        ctext(fb, "offline: data is old", H - 32, FG)
+        ctext(fb, "no fresh data", H - 32, FG)

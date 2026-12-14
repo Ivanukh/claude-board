@@ -1,8 +1,9 @@
-# Claude Board — прошивка для Raspberry Pi Pico W + Waveshare Pico-LCD-1.3 (MicroPython).
-# Джойстик вліво/вправо (або натиск) — інший екран; вгору/вниз — прокрутка сесій;
-# A — яскравість; B — автоперегортання екранів; Y — оновити дані зараз; X — назад на "LIMITS".
+# Claude Board: автономна прошивка для Raspberry Pi Pico W + Waveshare Pico-LCD-1.3 (MicroPython).
+# Pico сам підключається до Wi-Fi, синхронізує час і раз на кілька хвилин питає в Anthropic ліміти.
+# Джойстик вліво/вправо (або натиск): інший екран; A: яскравість; B: автоперегортання;
+# X: на екран LIMITS; Y: перевірити ліміти зараз.
+import gc
 import json
-import socket
 import time
 
 import network
@@ -12,11 +13,13 @@ import config
 import ui
 from lcd import LCD
 
-BEACON_PORT = 47800
+lcd = LCD()   # великий буфер кадру виділяємо першим, поки памʼять не фрагментована
+gc.collect()
 
-lcd = LCD()
-st = {"screen": 0, "scroll": 0, "data": None, "link": False, "elapsed": 0,
-      "status": [], "server": config.SERVER or ""}
+import claude_api  # noqa: E402
+
+HIST_FILE = "hist.json"
+st = {"screen": 0, "scroll": 0, "data": None, "link": False, "elapsed": 0, "status": []}
 
 BTN = {name: Pin(n, Pin.IN, Pin.PULL_UP) for name, n in (
     ("A", 15), ("B", 17), ("X", 19), ("Y", 21),
@@ -25,7 +28,6 @@ _prev = {k: 1 for k in BTN}
 
 
 def pressed():
-    """Повертає список кнопок, натиснутих з моменту минулого виклику (активний рівень — 0)."""
     out = []
     for k, p in BTN.items():
         v = p.value()
@@ -41,6 +43,43 @@ def status(*lines):
     lcd.show()
 
 
+# --------------------------------------------------------------------- час
+def utc_offset(t):
+    off = config.TZ_HOURS * 3600
+    if not config.EU_DST:
+        return off
+    y = time.gmtime(t)[0]
+
+    def last_sunday(month):
+        # останній день місяця, потім назад до неділі (weekday: 0=Пн .. 6=Нд)
+        nxt = time.mktime((y + (month == 12), month % 12 + 1, 1, 1, 0, 0, 0, 0))
+        d = nxt - 86400
+        while time.gmtime(d)[6] != 6:
+            d -= 86400
+        return d  # 01:00 UTC
+
+    if last_sunday(3) <= t < last_sunday(10):
+        off += 3600
+    return off
+
+
+def local(t=None):
+    t = time.time() if t is None else t
+    return time.gmtime(t + utc_offset(t))
+
+
+def sync_time():
+    import ntptime
+    for host in ("pool.ntp.org", "time.google.com"):
+        try:
+            ntptime.host = host
+            ntptime.settime()
+            return True
+        except Exception:
+            time.sleep(1)
+    return False
+
+
 # ------------------------------------------------------------------ мережа
 wlan = network.WLAN(network.STA_IF)
 
@@ -50,7 +89,7 @@ def wifi_connect():
         return True
     wlan.active(True)
     try:
-        wlan.config(pm=0xa11140)  # вимкнути енергозбереження — стабільніше зʼєднання
+        wlan.config(pm=0xa11140)  # без енергозбереження: стабільніше зʼєднання
     except Exception:
         pass
     wlan.connect(config.WIFI_SSID, config.WIFI_PASSWORD)
@@ -63,56 +102,32 @@ def wifi_connect():
     return False
 
 
-beacon_sock = None
-
-
-def beacon_open():
-    global beacon_sock
+# ---------------------------------------------------------------- історія
+def hist_load():
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("0.0.0.0", BEACON_PORT))
-        s.setblocking(False)
-        beacon_sock = s
-    except OSError:
-        beacon_sock = None
+        with open(HIST_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return []
 
 
-def beacon_check():
-    """Читає UDP-маячок сервера: 'CLAUDEBOARD <port>'."""
-    if config.SERVER or beacon_sock is None:
-        return
+def hist_save(h):
     try:
-        msg, addr = beacon_sock.recvfrom(64)
-    except OSError:
-        return
-    parts = msg.decode().split()
-    if len(parts) == 2 and parts[0] == "CLAUDEBOARD":
-        st["server"] = "%s:%s" % (addr[0], parts[1])
+        with open(HIST_FILE, "w") as f:
+            json.dump(h, f)
+    except Exception:
+        pass
 
 
-def http_get(path):
-    host, _, port = st["server"].partition(":")
-    port = int(port or 8765)
-    ai = socket.getaddrinfo(host, port)[0][-1]
-    s = socket.socket()
-    s.settimeout(4)
-    try:
-        s.connect(ai)
-        s.send(("GET %s HTTP/1.0\r\nHost: %s\r\n\r\n" % (path, host)).encode())
-        chunks = []
-        while True:
-            b = s.recv(1024)
-            if not b:
-                break
-            chunks.append(b)
-    finally:
-        s.close()
-    raw = b"".join(chunks)
-    head, _, body = raw.partition(b"\r\n\r\n")
-    if b" 200 " not in head.split(b"\r\n")[0]:
-        raise OSError("http")
-    return json.loads(body)
+def hist_series(h, now, hours=24, points=48):
+    step = hours * 3600 // points
+    start = now - hours * 3600
+    out = [-1] * points
+    for t, p in h:
+        i = int((t - start) // step)
+        if 0 <= i < points:
+            out[i] = int(p + 0.5)
+    return out
 
 
 # ------------------------------------------------------------- головний цикл
@@ -122,19 +137,29 @@ def main():
     lcd.backlight(bright[bi])
     auto = config.AUTO_ROTATE_SECONDS
     rotate_on = auto > 0
+    poll_s = max(5, config.POLL_MINUTES) * 60
+
+    if not config.CLAUDE_TOKEN:
+        status("no CLAUDE_TOKEN", "in config.py", "run: claude setup-token")
+        while True:
+            time.sleep(1)
+
     status("starting...")
     wifi_connect()
-    beacon_open()
+    status("syncing time...")
+    time_ok = sync_time()
 
-    recv_at = time.ticks_ms()
-    last_poll = time.ticks_add(time.ticks_ms(), -100000)
+    hist = hist_load()
+    limits, src, err = None, "", ""
+    fetched_at = 0          # time.time() останньої вдалої перевірки
+    next_poll = 0           # time.time() наступної перевірки
+    last_try = 0
     last_draw = 0
     last_rot = time.ticks_ms()
-    fails = 0
-    want_refresh = False
 
     while True:
-        now = time.ticks_ms()
+        now_ms = time.ticks_ms()
+        now = time.time()
         dirty = False
 
         for b in pressed():
@@ -142,14 +167,8 @@ def main():
             n = len(ui.SCREENS)
             if b in ("RIGHT", "CTRL"):
                 st["screen"] = (st["screen"] + 1) % n
-                st["scroll"] = 0
             elif b == "LEFT":
                 st["screen"] = (st["screen"] - 1) % n
-                st["scroll"] = 0
-            elif b == "UP":
-                st["scroll"] = max(0, st["scroll"] - 1)
-            elif b == "DOWN":
-                st["scroll"] += 1
             elif b == "A":
                 bi = (bi + 1) % len(bright)
                 lcd.backlight(bright[bi])
@@ -158,47 +177,70 @@ def main():
                 auto = auto or 10
             elif b == "X":
                 st["screen"] = 0
-            elif b == "Y":
-                want_refresh = True
-            last_rot = now
+            elif b == "Y" and now - last_try > 60:
+                next_poll = 0
+            last_rot = now_ms
 
-        if rotate_on and time.ticks_diff(now, last_rot) > auto * 1000:
+        if rotate_on and time.ticks_diff(now_ms, last_rot) > auto * 1000:
             st["screen"] = (st["screen"] + 1) % len(ui.SCREENS)
-            last_rot = now
+            last_rot = now_ms
             dirty = True
 
         if not wlan.isconnected():
             st["link"] = False
             wifi_connect()
             continue
+        if not time_ok:
+            time_ok = sync_time()
 
-        beacon_check()
-
-        if st["server"] and (want_refresh or
-                             time.ticks_diff(now, last_poll) > config.POLL_SECONDS * 1000):
-            last_poll = now
+        if now >= next_poll:
+            last_try = now
+            if st["data"] is None:
+                status("checking limits...")
+            gc.collect()
             try:
-                st["data"] = http_get("/data?refresh=1" if want_refresh else "/data")
-                recv_at = time.ticks_ms()
-                st["link"] = True
-                fails = 0
-            except Exception as e:
-                fails += 1
-                if fails >= 3:
-                    st["link"] = False
-                    st["status"] = ["server " + st["server"], "error: %s" % e]
-                    if fails >= 6 and not config.SERVER:
-                        st["server"] = ""   # шукаємо сервер знову за маячком
-            want_refresh = False
+                lim, s, e = claude_api.fetch_limits(config.CLAUDE_TOKEN, config.MODEL)
+            except Exception as ex:
+                lim, s, e = None, "", "net: %r" % ex
+            gc.collect()
+            if lim:
+                limits, src, err = lim, s, ""
+                fetched_at = time.time()
+                next_poll = fetched_at + poll_s
+                if "5h" in lim:
+                    hist.append([int(fetched_at), round(lim["5h"]["p"], 1)])
+                    hist = [r for r in hist if r[0] > fetched_at - 86400]
+                    hist_save(hist)
+            else:
+                err = e[:60]
+                next_poll = time.time() + (poll_s if e.startswith("http 4") else 120)
             dirty = True
-        elif not st["server"]:
-            st["status"] = ["IP " + wlan.ifconfig()[0], "looking for server", "(UDP %d)" % BEACON_PORT]
 
-        if dirty or time.ticks_diff(now, last_draw) > 1000:
-            st["elapsed"] = time.ticks_diff(time.ticks_ms(), recv_at) // 1000
+        if dirty or time.ticks_diff(now_ms, last_draw) > 1000:
+            now = time.time()
+            lt = local(now)
+            lim_view = {}
+            for k, w in (limits or {}).items():
+                left = (w["reset"] - now) if w.get("reset") else None
+                p = w["p"]
+                if left is not None and left <= 0:
+                    p, left = 0.0, 0   # вікно вже скинулось
+                lim_view[k] = {"p": p, "r": left}
+            st["data"] = {
+                "time": "%02d:%02d" % (lt[3], lt[4]) if time_ok else "--:--",
+                "lim": lim_view,
+                "src": src,
+                "age": int(now - fetched_at) if fetched_at else None,
+                "err": err,
+                "u24": hist_series(hist, now),
+            }
+            st["link"] = bool(fetched_at) and now - fetched_at < poll_s * 2.5
+            st["next_in"] = max(0, int(next_poll - now))
+            st["ip"] = wlan.ifconfig()[0]
+            st["status"] = [err] if err else []
             ui.draw(lcd, st)
             lcd.show()
-            last_draw = now
+            last_draw = now_ms
         time.sleep_ms(20)
 
 

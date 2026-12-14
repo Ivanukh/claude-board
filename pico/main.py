@@ -1,16 +1,17 @@
 # Claude Board: автономна прошивка для Raspberry Pi Pico W + Waveshare Pico-LCD-1.3 (MicroPython).
 # Pico сам підключається до Wi-Fi, синхронізує час і раз на кілька хвилин питає в Anthropic ліміти.
 # Джойстик вліво/вправо (або натиск): інший екран; A: яскравість; B: автоперегортання;
-# X: на екран LIMITS; Y: перевірити ліміти зараз.
+# X: на екран LIMITS; Y: перевірити ліміти зараз; утримати центр джойстика: налаштування Wi-Fi.
 import gc
 import json
 import time
 
 import network
-from machine import Pin
 
+import buttons
 import config
 import ui
+import wifi_setup
 from lcd import LCD
 
 lcd = LCD()   # великий буфер кадру виділяємо першим, поки памʼять не фрагментована
@@ -20,22 +21,6 @@ import claude_api  # noqa: E402
 
 HIST_FILE = "hist.json"
 st = {"screen": 0, "scroll": 0, "data": None, "link": False, "elapsed": 0, "status": []}
-
-BTN = {name: Pin(n, Pin.IN, Pin.PULL_UP) for name, n in (
-    ("A", 15), ("B", 17), ("X", 19), ("Y", 21),
-    ("UP", 2), ("DOWN", 18), ("LEFT", 16), ("RIGHT", 20), ("CTRL", 3))}
-_prev = {k: 1 for k in BTN}
-
-
-def pressed():
-    out = []
-    for k, p in BTN.items():
-        v = p.value()
-        if v == 0 and _prev[k] == 1:
-            out.append(k)
-        _prev[k] = v
-    return out
-
 
 def status(*lines):
     st["status"] = list(lines)
@@ -84,7 +69,16 @@ def sync_time():
 wlan = network.WLAN(network.STA_IF)
 
 
-def wifi_connect():
+def known_networks():
+    known = wifi_setup.load_known()
+    ssid = getattr(config, "WIFI_SSID", "")
+    if ssid and ssid not in known:
+        known[ssid] = getattr(config, "WIFI_PASSWORD", "")
+    return known
+
+
+def wifi_connect(interactive=True):
+    """Підключається до відомої мережі; якщо не вдалось і interactive — відкриває налаштування."""
     if wlan.isconnected():
         return True
     wlan.active(True)
@@ -92,13 +86,13 @@ def wifi_connect():
         wlan.config(pm=0xa11140)  # без енергозбереження: стабільніше зʼєднання
     except Exception:
         pass
-    wlan.connect(config.WIFI_SSID, config.WIFI_PASSWORD)
-    for i in range(30):
-        if wlan.isconnected():
+    status("Wi-Fi: searching...")
+    if wifi_setup.auto_connect(wlan, lcd, known_networks()):
+        return True
+    while interactive:
+        if wifi_setup.run(lcd, wlan, buttons):
+            buttons.clear()
             return True
-        status("Wi-Fi: " + config.WIFI_SSID, "connecting %ds" % i)
-        time.sleep(1)
-    status("Wi-Fi failed", "check config.py", "status %d" % wlan.status())
     return False
 
 
@@ -156,13 +150,14 @@ def main():
     last_try = 0
     last_draw = 0
     last_rot = time.ticks_ms()
+    wifi_lost = 0
 
     while True:
         now_ms = time.ticks_ms()
         now = time.time()
         dirty = False
 
-        for b in pressed():
+        for b in buttons.pressed():
             dirty = True
             n = len(ui.SCREENS)
             if b in ("RIGHT", "CTRL"):
@@ -179,6 +174,13 @@ def main():
                 st["screen"] = 0
             elif b == "Y" and now - last_try > 60:
                 next_poll = 0
+            elif b == "CTRL_LONG":   # утримати центр джойстика 1.5 с — налаштування Wi-Fi
+                wifi_setup.run(lcd, wlan, buttons)
+                buttons.clear()
+                if not wlan.isconnected():
+                    wifi_connect()
+                if not time_ok:
+                    time_ok = sync_time()
             last_rot = now_ms
 
         if rotate_on and time.ticks_diff(now_ms, last_rot) > auto * 1000:
@@ -188,7 +190,13 @@ def main():
 
         if not wlan.isconnected():
             st["link"] = False
-            wifi_connect()
+            wifi_lost += 1
+            # кілька спроб тихо перепідключитись, потім — екран вибору мережі
+            if not wifi_connect(interactive=wifi_lost >= 3):
+                status("Wi-Fi lost", "retrying...")
+                time.sleep(10)
+            else:
+                wifi_lost = 0
             continue
         if not time_ok:
             time_ok = sync_time()

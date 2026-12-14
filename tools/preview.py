@@ -44,8 +44,16 @@ for i, n in enumerate(ui.SCREENS):
     st = {'screen': i, 'data': data, 'link': True, 'elapsed': 0, 'next_in': 420, 'ip': '192.168.1.77'}
     ui.draw(fb, st)
     names.append(save(fb, '%d_%s.png' % (i + 1, n.lower().replace(' ', '_'))))
-sheet = Image.new('RGB', (len(names) * 500, 500), (255, 255, 255))
+import wifi_setup  # noqa: E402
+nets = [('Office', -48, True), ('Home', -52, True), ('Cafe Free', -71, False),
+        ('TP-Link_3F2A', -78, True), ('Neighbors', -86, True)]
+wifi_setup.draw_list(fb, nets, 1, 0, {'Home': 'x'})
+names.append(save(fb, '4_wifi_list.png'))
+wifi_setup.draw_keyboard(fb, 'Office', 'Sunny2026', 0, 2, 3, True)
+names.append(save(fb, '5_wifi_keyboard.png'))
+cols = 3
+sheet = Image.new('RGB', (cols * 500, ((len(names) + cols - 1) // cols) * 500), (255, 255, 255))
 for k, n in enumerate(names):
-    sheet.paste(Image.open(os.path.join(out, n)), (k * 500 + 10, 10))
+    sheet.paste(Image.open(os.path.join(out, n)), ((k % cols) * 500 + 10, (k // cols) * 500 + 10))
 sheet.save(os.path.join(out, 'all_screens.png'))
 print(names)

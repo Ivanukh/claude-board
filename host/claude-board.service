@@ -1,0 +1,14 @@
+# Автозапуск сервера Claude Board як користувацької служби systemd.
+# Скопіюйте у ~/.config/systemd/user/ і виконайте:
+#   systemctl --user daemon-reload && systemctl --user enable --now claude-board
+[Unit]
+Description=Claude Board server (usage display for Pico W)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/claude-board/host/claude_board.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

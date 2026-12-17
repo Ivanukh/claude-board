@@ -199,12 +199,11 @@ def scr_clock(fb, p, el, st):
             bar(fb, 32, y, 150, 12, w["p"], level_color(w["p"]))
             rtext(fb, "%d%%" % int(w["p"] + 0.5), 232, y + 2, FG)
         y += 22
-    nxt = st.get("next_in")
-    if nxt is not None:
-        text(fb, "next check in " + fmt_dur(nxt), 8, y + 8, DIM)
+    if st.get("ip"):
+        text(fb, "IP " + st.get("ip", "?"), 8, y + 8, DIM)
     if p.get("src"):
         text(fb, "source: " + p["src"], 8, y + 20, DIM)
-    footer(fb, ("IP " + st.get("ip", "?"))[:29], FAINT)
+    footer(fb, ("server " + (st.get("server") or "?"))[:29], FAINT)
 
 
 def draw(fb, st):

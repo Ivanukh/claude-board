@@ -22,7 +22,7 @@ data = {
     'lim': {'5h': {'p': 39.0, 'r': 2 * 3600 + 13 * 60},
             '7d': {'p': 41.2, 'r': 3 * 86400 + 5 * 3600},
             '7d_sonnet': {'p': 12.0, 'r': 3 * 86400}},
-    'src': 'headers', 'age': 180, 'err': '', 'u24': u24,
+    'src': 'api', 'age': 180, 'err': '', 'u24': u24,
 }
 
 
@@ -41,7 +41,7 @@ def save(fb, name):
 fb = framebuf.FrameBuffer(None, 240, 240, framebuf.RGB565)
 names = []
 for i, n in enumerate(ui.SCREENS):
-    st = {'screen': i, 'data': data, 'link': True, 'elapsed': 0, 'next_in': 420, 'ip': '192.168.1.77'}
+    st = {'screen': i, 'data': data, 'link': True, 'elapsed': 0, 'ip': '192.168.1.77', 'server': '192.168.1.50:8765'}
     ui.draw(fb, st)
     names.append(save(fb, '%d_%s.png' % (i + 1, n.lower().replace(' ', '_'))))
 import wifi_setup  # noqa: E402

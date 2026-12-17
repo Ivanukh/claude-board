@@ -1,9 +1,9 @@
-# Claude Board: автономна прошивка для Raspberry Pi Pico W + Waveshare Pico-LCD-1.3 (MicroPython).
-# Pico сам підключається до Wi-Fi, синхронізує час і раз на кілька хвилин питає в Anthropic ліміти.
+# Claude Board: прошивка для Raspberry Pi Pico W / Pico 2 W + Waveshare Pico-LCD-1.3 (MicroPython).
+# Pico підключається до Wi-Fi, синхронізує час і кожні кілька секунд забирає ліміти
+# із сервера claude_board.py на компʼютері.
 # Джойстик вліво/вправо (або натиск): інший екран; A: яскравість; B: автоперегортання;
 # X: на екран LIMITS; Y: перевірити ліміти зараз; утримати центр джойстика: налаштування Wi-Fi.
 import gc
-import json
 import time
 
 import network
@@ -17,9 +17,8 @@ from lcd import LCD
 lcd = LCD()   # великий буфер кадру виділяємо першим, поки памʼять не фрагментована
 gc.collect()
 
-import claude_api  # noqa: E402
+from server_client import Server  # noqa: E402
 
-HIST_FILE = "hist.json"
 st = {"screen": 0, "scroll": 0, "data": None, "link": False, "elapsed": 0, "status": []}
 
 def status(*lines):
@@ -96,34 +95,6 @@ def wifi_connect(interactive=True):
     return False
 
 
-# ---------------------------------------------------------------- історія
-def hist_load():
-    try:
-        with open(HIST_FILE) as f:
-            return json.load(f)
-    except Exception:
-        return []
-
-
-def hist_save(h):
-    try:
-        with open(HIST_FILE, "w") as f:
-            json.dump(h, f)
-    except Exception:
-        pass
-
-
-def hist_series(h, now, hours=24, points=48):
-    step = hours * 3600 // points
-    start = now - hours * 3600
-    out = [-1] * points
-    for t, p in h:
-        i = int((t - start) // step)
-        if 0 <= i < points:
-            out[i] = int(p + 0.5)
-    return out
-
-
 # ------------------------------------------------------------- головний цикл
 def main():
     bright = [15, 35, 60, 100]
@@ -131,23 +102,20 @@ def main():
     lcd.backlight(bright[bi])
     auto = config.AUTO_ROTATE_SECONDS
     rotate_on = auto > 0
-    poll_s = max(5, config.POLL_MINUTES) * 60
-
-    if not config.CLAUDE_TOKEN:
-        status("no CLAUDE_TOKEN", "in config.py", "run: claude setup-token")
-        while True:
-            time.sleep(1)
+    poll_s = max(2, getattr(config, "POLL_SECONDS", 5))
+    want_refresh = False
 
     status("starting...")
     wifi_connect()
     status("syncing time...")
     time_ok = sync_time()
 
-    hist = hist_load()
+    u24 = []
+    server = Server(getattr(config, "SERVER", ""))
     limits, src, err = None, "", ""
     fetched_at = 0          # time.time() останньої вдалої перевірки
     next_poll = 0           # time.time() наступної перевірки
-    last_try = 0
+    last_ntp = time.ticks_ms()
     last_draw = 0
     last_rot = time.ticks_ms()
     wifi_lost = 0
@@ -172,8 +140,9 @@ def main():
                 auto = auto or 10
             elif b == "X":
                 st["screen"] = 0
-            elif b == "Y" and now - last_try > 60:
+            elif b == "Y":
                 next_poll = 0
+                want_refresh = True
             elif b == "CTRL_LONG":   # утримати центр джойстика 1.5 с — налаштування Wi-Fi
                 wifi_setup.run(lcd, wlan, buttons)
                 buttons.clear()
@@ -198,30 +167,22 @@ def main():
             else:
                 wifi_lost = 0
             continue
-        if not time_ok:
+        if not time_ok and time.ticks_diff(now_ms, last_ntp) > 60000:
+            last_ntp = now_ms
             time_ok = sync_time()
 
+        server.listen()
         if now >= next_poll:
-            last_try = now
-            if st["data"] is None:
-                status("checking limits...")
-            gc.collect()
-            try:
-                lim, s, e = claude_api.fetch_limits(config.CLAUDE_TOKEN, config.MODEL)
-            except Exception as ex:
-                lim, s, e = None, "", "net: %r" % ex
-            gc.collect()
-            if lim:
-                limits, src, err = lim, s, ""
+            lim, s_, e, u = server.fetch(want_refresh)
+            want_refresh = False
+            next_poll = time.time() + poll_s
+            if lim is not None:
+                limits, src, err = lim, s_, e or ""
                 fetched_at = time.time()
-                next_poll = fetched_at + poll_s
-                if "5h" in lim:
-                    hist.append([int(fetched_at), round(lim["5h"]["p"], 1)])
-                    hist = [r for r in hist if r[0] > fetched_at - 86400]
-                    hist_save(hist)
+                if u is not None:
+                    u24 = u
             else:
                 err = e[:60]
-                next_poll = time.time() + (poll_s if e.startswith("http 4") else 120)
             dirty = True
 
         if dirty or time.ticks_diff(now_ms, last_draw) > 1000:
@@ -240,11 +201,11 @@ def main():
                 "src": src,
                 "age": int(now - fetched_at) if fetched_at else None,
                 "err": err,
-                "u24": hist_series(hist, now),
+                "u24": u24,
             }
-            st["link"] = bool(fetched_at) and now - fetched_at < poll_s * 2.5
-            st["next_in"] = max(0, int(next_poll - now))
+            st["link"] = bool(fetched_at) and now - fetched_at < poll_s * 4
             st["ip"] = wlan.ifconfig()[0]
+            st["server"] = server.addr
             st["status"] = [err] if err else []
             ui.draw(lcd, st)
             lcd.show()
